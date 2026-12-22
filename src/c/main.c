@@ -176,10 +176,10 @@ static void draw_dial(GContext *ctx) {
 }
 
 static void draw_numerals(GContext *ctx) {
-  static const char *labels[] = {"", "1", "2", "", "4", "5", "", "7", "8", "", "10", "11"};
+  static const char *labels[] = {"", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11"};  // 3と9はサブダイヤルの下に半分隠れる
   for (int h = 1; h < 12; h++) {
     if (!labels[h][0]) continue;
-    const GPoint p = polar(GPoint(CX, CY), 870, ang(h * 300));
+    const GPoint p = polar(GPoint(CX, CY), h % 6 == 3 ? 985 : 870, ang(h * 300));  // 3と9は外へ出し、半分見せる
     text_at(ctx, labels[h], s_f_num, p.x, p.y, 22, 7, GColorWhite);
   }
   // 12時の三角と、両脇の点
@@ -252,9 +252,6 @@ static void draw_fuel(GContext *ctx) {
   text_at(ctx, "1/2", s_f_tiny, p.x, p.y + 4, 9, 3, GColorWhite);
   p = polar(c, 1110, ang(1260 - 40));
   text_at(ctx, "F", s_f_tiny, p.x, p.y, 9, 3, GColorWhite);
-  char buf[12];
-  snprintf(buf, sizeof(buf), "FUEL %d%%", pct);
-  text_at(ctx, buf, s_f_tiny, CX, 219, 9, 3, C_GREY);
 }
 
 // 左のサブダイヤル: UTC の24時間計（0 が上）
