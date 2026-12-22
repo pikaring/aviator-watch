@@ -303,21 +303,22 @@ static GPoint sky_point(GPoint c, SkyPos p) {
   return GPoint(c.x + x, c.y + y);
 }
 
-static void draw_moon_disc(GContext *ctx, GPoint m, int r, bool dim) {
+// dim: 地平線の下。daytime: 太陽が出ているあいだ（昼の月は空になじむ淡い色にする）
+static void draw_moon_disc(GContext *ctx, GPoint m, int r, bool dim, bool daytime) {
   const int age = moon_age100();
   const int32_t phase = (int32_t)((int64_t)age * TRIG_MAX_ANGLE / 2953);  // 0 新月 → 半周 満月
   const int32_t k = cos_lookup(phase);
   const bool right_lit = (phase < TRIG_MAX_ANGLE / 2) != (s_lat < 0);
   // 欠けた部分は塗らず、空の色を透かす。新月では輪郭線だけになる
   graphics_context_set_stroke_width(ctx, 1);
-  graphics_context_set_stroke_color(ctx, dim ? GColorArmyGreen : GColorPastelYellow);
+  graphics_context_set_stroke_color(ctx, dim ? GColorArmyGreen : daytime ? GColorPictonBlue : GColorPastelYellow);
   for (int y = -r; y <= r; y++) {
     const int w = (int)fsqrt((float)(r * r - y * y));
     const int t = w * k / TRIG_MAX_RATIO;
     const int l = right_lit ? t : -w, rr = right_lit ? w : -t;
     if (rr > l) graphics_draw_line(ctx, GPoint(m.x + l, m.y + y), GPoint(m.x + rr, m.y + y));
   }
-  graphics_context_set_stroke_color(ctx, dim ? GColorDarkGray : GColorLightGray);
+  graphics_context_set_stroke_color(ctx, dim ? GColorDarkGray : daytime ? GColorVividCerulean : GColorLightGray);
   graphics_draw_circle(ctx, m, r);
 }
 
@@ -367,7 +368,7 @@ static void draw_sun_moon(GContext *ctx) {
 
   // 月、そのあと太陽（重なったら太陽を上に）
   const GPoint mp = sky_point(c, s_moon_pos), sp = sky_point(c, s_sun_pos);
-  draw_moon_disc(ctx, mp, 7, s_moon_pos.alt < 0);
+  draw_moon_disc(ctx, mp, 7, s_moon_pos.alt < 0, day);
   draw_sun_disc(ctx, sp, s_sun_pos.alt < -0.833f);
 
   graphics_context_set_stroke_color(ctx, GColorCadetBlue);
