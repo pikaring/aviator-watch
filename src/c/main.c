@@ -292,8 +292,18 @@ static GPoint sky_point(GPoint c, SkyPos p) {
   if (rel > 180) rel -= 360;
   if (rel < -180) rel += 360;
   if (s_lat < 0) rel = -rel;  // 北を向くと、東は右
-  // 高さは sin で目盛る。地平線に近い低い太陽や月も、離れて見える
-  return GPoint(c.x + (int)(rel / 180 * 26), c.y + 2 - (int)(fsin(RAD(p.alt)) * 24));
+  // 高さは sin の平方根で目盛る。冬の低い太陽（25°）でも、地平線から 18px ほど上に出る
+  const float sn = fsin(RAD(p.alt));
+  const float k = sn >= 0 ? fsqrt(sn) : -fsqrt(-sn);
+  int x = (int)(rel / 180 * 26), y = 2 - (int)(k * 28);
+  // 円盤の縁（半径28）からはみ出さないよう、中心へ寄せる
+  const int r2 = x * x + y * y;
+  if (r2 > 28 * 28) {
+    const int r = (int)fsqrt((float)r2);
+    x = x * 28 / r;
+    y = y * 28 / r;
+  }
+  return GPoint(c.x + x, c.y + y);
 }
 
 static void draw_moon_disc(GContext *ctx, GPoint m, int r, bool dim) {
@@ -382,8 +392,9 @@ static void draw_brand_and_date(GContext *ctx) {
     if (*p >= 'a' && *p <= 'z') *p -= 'a' - 'A';
   }
   strftime(date, sizeof(date), "%d", &s_local);
-  text_at(ctx, day, s_f_day, 117, 178, 11, 4, GColorBlack);
-  text_at(ctx, date, s_f_date, 145, 177, 14, 6, GColorBlack);
+  // 曜日と日付は、字の下端を183行目にそろえる
+  text_at(ctx, day, s_f_day, 117, 179, 11, 4, GColorBlack);
+  text_at(ctx, date, s_f_date, 145, 179, 14, 6, GColorBlack);
 }
 
 // 剣型の針: 先端、中心の左右、尾の4点
