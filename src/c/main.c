@@ -33,8 +33,6 @@ static bool s_show_seconds = true, s_show_compass = true;
 static int s_heading = -1;         // 度。-1 は未取得
 static int s_battery = 100;
 static int32_t s_lat = DEFAULT_LAT, s_lon = DEFAULT_LON;
-static int s_sunrise = 360, s_sunset = 1080;  // その日の日の出・日の入り（0時からの分）。-1 は一日中夜、1440 は一日中昼
-static int s_sun_day = -1;         // 日の出を計算した日（tm_yday）
 
 // ---------- 小さな道具 ----------
 static int32_t ang(int32_t deg10) {  // 0.1° → Pebble の角度
@@ -98,42 +96,59 @@ static float fsqrt(float x) {
   for (int i = 0; i < 20; i++) r = (r + x / r) / 2;
   return r;
 }
-static float facos(float x) {
-  const int32_t a = atan2_lookup((int16_t)(fsqrt(1 - x * x) * 10000), (int16_t)(x * 10000));
-  return (float)a / TRIG_MAX_ANGLE * 2 * PI_F;
+
+// 角度を 0〜360 にそろえる
+static float wrap360(float d) {
+  const int k = (int)(d / 360);
+  d -= 360.0f * k;
+  return d < 0 ? d + 360 : d;
+}
+static float fatan2(float y, float x) {  // 度で返す（-180〜180）
+  const float m = (y < 0 ? -y : y) > (x < 0 ? -x : x) ? (y < 0 ? -y : y) : (x < 0 ? -x : x);
+  if (m == 0) return 0;
+  const int32_t a = atan2_lookup((int16_t)(y / m * 30000), (int16_t)(x / m * 30000));
+  const float d = (float)a * 360 / TRIG_MAX_ANGLE;
+  return d > 180 ? d - 360 : d;
+}
+static float fasin(float x) {  // 度
+  return fatan2(x, fsqrt(1 - x * x));
+}
+#define RAD(d) ((d) * PI_F / 180)
+
+typedef struct {
+  float alt, az;  // 高度と方位（度。方位は北0・東90）
+} SkyPos;
+
+static SkyPos s_sun_pos, s_moon_pos;
+static int s_sky_min = -1;  // 位置を計算した分（その日の0時から）
+
+// 黄経・黄緯（度）から、いまの観測地での高度・方位を求める
+static SkyPos to_horizon(float lon_ecl, float lat_ecl, float d) {
+  const float e = RAD(23.439f), l = RAD(lon_ecl), b = RAD(lat_ecl);
+  const float ra = fatan2(fsin(l) * fcos(e) - fsin(b) / fcos(b) * fsin(e), fcos(l));
+  const float dec = fasin(fsin(b) * fcos(e) + fcos(b) * fsin(e) * fsin(l));
+  const float lst = wrap360(280.16f + 360.9856235f * d + s_lon / 10000.0f);
+  const float h = RAD(wrap360(lst - ra)), phi = RAD(s_lat / 10000.0f), dr = RAD(dec);
+  SkyPos p;
+  p.alt = fasin(fsin(phi) * fsin(dr) + fcos(phi) * fcos(dr) * fcos(h));
+  p.az = wrap360(fatan2(fsin(h), fcos(h) * fsin(phi) - fsin(dr) / fcos(dr) * fcos(phi)) + 180);
+  return p;
 }
 
-// NOAA の簡易式で、その日の日の出・日の入りを地方時の分で求める
-static void calc_sun(void) {
-  const float lat = s_lat / 10000.0f * PI_F / 180, lon = s_lon / 10000.0f;
-  const float g = 2 * PI_F / 365 * s_local.tm_yday;
-  const float eqtime = 229.18f * (0.000075f + 0.001868f * fcos(g) - 0.032077f * fsin(g) - 0.014615f * fcos(2 * g) -
-                                  0.040849f * fsin(2 * g));
-  const float decl = 0.006918f - 0.399912f * fcos(g) + 0.070257f * fsin(g) - 0.006758f * fcos(2 * g) +
-                     0.000907f * fsin(2 * g) - 0.002697f * fcos(3 * g) + 0.00148f * fsin(3 * g);
-  const float cos_ha = (fcos(90.833f * PI_F / 180) / (fcos(lat) * fcos(decl))) - fsin(lat) / fcos(lat) * fsin(decl) / fcos(decl);
-  s_sun_day = s_local.tm_yday;
-  if (cos_ha > 1) {  // 一日中夜
-    s_sunrise = -1;
-    s_sunset = -1;
-    return;
-  }
-  if (cos_ha < -1) {  // 一日中昼
-    s_sunrise = 0;
-    s_sunset = 1440;
-    return;
-  }
-  const float ha = facos(cos_ha) * 180 / PI_F;
-  const int offset = s_local.tm_gmtoff / 60;
-  s_sunrise = ((int)(720 - 4 * (lon + ha) - eqtime) + offset + 1440) % 1440;
-  s_sunset = ((int)(720 - 4 * (lon - ha) - eqtime) + offset + 1440) % 1440;
+// 太陽と月のいまの位置（誤差は1度ほどの簡易式）
+static void calc_sky(void) {
+  s_sky_min = s_local.tm_hour * 60 + s_local.tm_min;
+  const float d = (float)((int32_t)(s_utc - 946728000)) / 86400;  // 2000-01-01 12:00 UTC からの日数
+  const float g = RAD(wrap360(357.528f + 0.9856003f * d));
+  const float sun_lon = wrap360(280.460f + 0.9856474f * d) + 1.915f * fsin(g) + 0.020f * fsin(2 * g);
+  s_sun_pos = to_horizon(sun_lon, 0, d);
+  const float L = wrap360(218.316f + 13.176396f * d), M = RAD(wrap360(134.963f + 13.064993f * d));
+  const float F = RAD(wrap360(93.272f + 13.229350f * d));
+  s_moon_pos = to_horizon(L + 6.289f * fsin(M), 5.128f * fsin(F), d);
 }
 
 static bool is_day(void) {
-  const int m = s_local.tm_hour * 60 + s_local.tm_min;
-  if (s_sunrise < 0) return false;
-  if (s_sunset >= 1440) return true;
-  return s_sunrise <= s_sunset ? (m >= s_sunrise && m < s_sunset) : (m >= s_sunrise || m < s_sunset);
+  return s_sun_pos.alt > -0.833f;
 }
 
 // 月齢（日 × 100）。2000-01-06 18:14 UTC の新月から数える
@@ -271,84 +286,87 @@ static void draw_utc(GContext *ctx) {
   graphics_fill_circle(ctx, c, 3);
 }
 
-// 右のサブダイヤル: 星空に月（月相）と地球、昼夜で明るさが変わる太陽
-static void draw_sun_moon(GContext *ctx) {
-  const GPoint c = GPoint(192, 130);
-  graphics_context_set_fill_color(ctx, C_NAVY);
-  graphics_fill_circle(ctx, c, 33);
-  graphics_context_set_fill_color(ctx, C_NAVY2);
-  graphics_fill_circle(ctx, c, 29);
-  graphics_context_set_stroke_color(ctx, GColorCadetBlue);
-  graphics_context_set_stroke_width(ctx, 1);
-  graphics_draw_circle(ctx, c, 33);
+// 空の上の位置を、サブダイヤルの点に直す。北半球では南を向いた空（左が東、右が西）
+static GPoint sky_point(GPoint c, SkyPos p) {
+  float rel = p.az - (s_lat >= 0 ? 180 : 0);  // 正面からのずれ
+  if (rel > 180) rel -= 360;
+  if (rel < -180) rel += 360;
+  if (s_lat < 0) rel = -rel;  // 北を向くと、東は右
+  // 高さは sin で目盛る。地平線に近い低い太陽や月も、離れて見える
+  return GPoint(c.x + (int)(rel / 180 * 26), c.y + 2 - (int)(fsin(RAD(p.alt)) * 24));
+}
 
-  // 星（いつも同じ配置）
-  uint32_t seed = 12345;
-  for (int i = 0; i < 46; i++) {
-    seed = seed * 1103515245u + 12345u;
-    const int dx = (int)((seed >> 16) % 61) - 30;
-    seed = seed * 1103515245u + 12345u;
-    const int dy = (int)((seed >> 16) % 61) - 30;
-    if (dx * dx + dy * dy > 27 * 27) continue;
-    graphics_context_set_stroke_color(ctx, i % 3 ? GColorWhite : GColorPastelYellow);
-    graphics_draw_pixel(ctx, GPoint(c.x + dx, c.y + dy));
-  }
-
-  // 月: 1行ずつ、明るい部分と暗い部分を塗り分ける
-  const GPoint m = GPoint(c.x - 7, c.y - 8);
-  const int r = 14;
+static void draw_moon_disc(GContext *ctx, GPoint m, int r, bool dim) {
   const int age = moon_age100();
   const int32_t phase = (int32_t)((int64_t)age * TRIG_MAX_ANGLE / 2953);  // 0 新月 → 半周 満月
-  const int32_t k = cos_lookup(phase);  // 1 → -1 → 1
-  const bool waxing = phase < TRIG_MAX_ANGLE / 2;
-  const bool south = s_lat < 0;
+  const int32_t k = cos_lookup(phase);
+  const bool right_lit = (phase < TRIG_MAX_ANGLE / 2) != (s_lat < 0);
+  graphics_context_set_fill_color(ctx, GColorBlack);
+  graphics_fill_circle(ctx, m, r);
+  graphics_context_set_stroke_width(ctx, 1);
+  graphics_context_set_stroke_color(ctx, dim ? GColorArmyGreen : GColorPastelYellow);
   for (int y = -r; y <= r; y++) {
     const int w = (int)fsqrt((float)(r * r - y * y));
     const int t = w * k / TRIG_MAX_RATIO;
-    int lit_l, lit_r;
-    if (waxing != south) {  // 右側が光る
-      lit_l = t;
-      lit_r = w;
-    } else {
-      lit_l = -w;
-      lit_r = -t;
-    }
-    graphics_context_set_stroke_color(ctx, C_NAVY);
-    graphics_draw_line(ctx, GPoint(m.x - w, m.y + y), GPoint(m.x + w, m.y + y));
-    if (lit_r > lit_l) {
-      graphics_context_set_stroke_color(ctx, GColorPastelYellow);
-      graphics_draw_line(ctx, GPoint(m.x + lit_l, m.y + y), GPoint(m.x + lit_r, m.y + y));
+    const int l = right_lit ? t : -w, rr = right_lit ? w : -t;
+    if (rr > l) graphics_draw_line(ctx, GPoint(m.x + l, m.y + y), GPoint(m.x + rr, m.y + y));
+  }
+  graphics_context_set_stroke_color(ctx, dim ? GColorDarkGray : GColorLightGray);
+  graphics_draw_circle(ctx, m, r);
+}
+
+static void draw_sun_disc(GContext *ctx, GPoint s, bool dim) {
+  const GColor col = dim ? GColorWindsorTan : GColorYellow;
+  graphics_context_set_fill_color(ctx, col);
+  graphics_fill_circle(ctx, s, 4);
+  for (int i = 0; i < 8; i++) tick(ctx, s, 60, 90, ang(i * 450), 1, col);
+}
+
+// 右のサブダイヤル: 地平線を引き、いまの太陽と月を方位と高さの位置に置く。沈んでいるときは地面の側に暗く出す
+static void draw_sun_moon(GContext *ctx) {
+  const GPoint c = GPoint(192, 130);
+  const int hy = c.y + 2;  // 地平線
+  if (s_sky_min != s_local.tm_hour * 60 + s_local.tm_min) calc_sky();
+  const bool day = is_day();
+
+  // 空と地面
+  graphics_context_set_fill_color(ctx, day ? GColorCobaltBlue : C_NAVY);
+  graphics_fill_circle(ctx, c, 33);
+  graphics_context_set_fill_color(ctx, GColorBlack);
+  for (int y = hy; y <= c.y + 33; y++) {
+    const int dy = y - c.y;
+    const int w = (int)fsqrt((float)(33 * 33 - dy * dy));
+    graphics_fill_rect(ctx, GRect(c.x - w, y, w * 2 + 1, 1), 0, GCornerNone);
+  }
+  if (!day) {  // 夜は星
+    uint32_t seed = 12345;
+    for (int i = 0; i < 40; i++) {
+      seed = seed * 1103515245u + 12345u;
+      const int dx = (int)((seed >> 16) % 61) - 30;
+      seed = seed * 1103515245u + 12345u;
+      const int dy = (int)((seed >> 16) % 33) - 32;
+      if (dx * dx + dy * dy > 30 * 30 || c.y + dy >= hy - 1) continue;
+      graphics_context_set_stroke_color(ctx, i % 3 ? GColorWhite : GColorPastelYellow);
+      graphics_draw_pixel(ctx, GPoint(c.x + dx, c.y + dy));
     }
   }
-  graphics_context_set_stroke_color(ctx, GColorLightGray);
-  graphics_draw_circle(ctx, m, r);
+  // 地平線と方位
+  graphics_context_set_stroke_color(ctx, GColorCeleste);
+  graphics_context_set_stroke_width(ctx, 1);
+  graphics_draw_line(ctx, GPoint(c.x - 32, hy), GPoint(c.x + 32, hy));
+  const bool north = s_lat >= 0;
+  text_at(ctx, north ? "E" : "W", s_f_tiny, c.x - 26, hy + 6, 9, 3, C_GREY);
+  text_at(ctx, north ? "S" : "N", s_f_tiny, c.x, hy + 6, 9, 3, C_GREY);
+  text_at(ctx, north ? "W" : "E", s_f_tiny, c.x + 26, hy + 6, 9, 3, C_GREY);
 
-  // 地球
-  const GPoint e = GPoint(c.x - 17, c.y + 14);
-  graphics_context_set_fill_color(ctx, GColorBlueMoon);
-  graphics_fill_circle(ctx, e, 9);
-  graphics_context_set_fill_color(ctx, GColorIslamicGreen);
-  graphics_fill_circle(ctx, GPoint(e.x - 3, e.y - 3), 3);
-  graphics_fill_circle(ctx, GPoint(e.x + 3, e.y + 2), 3);
-  graphics_fill_rect(ctx, GRect(e.x - 1, e.y + 4, 3, 3), 0, GCornerNone);
-  graphics_context_set_fill_color(ctx, GColorWhite);
-  graphics_fill_rect(ctx, GRect(e.x + 1, e.y - 6, 4, 1), 0, GCornerNone);
-  graphics_fill_rect(ctx, GRect(e.x - 6, e.y + 2, 3, 1), 0, GCornerNone);
-  graphics_context_set_fill_color(ctx, C_NAVY);
-  graphics_fill_radial(ctx, GRect(e.x - 9, e.y - 9, 19, 19), GOvalScaleModeFitCircle, 9, DEG_TO_TRIGANGLE(200),
-                       DEG_TO_TRIGANGLE(340));
-  graphics_context_set_stroke_color(ctx, GColorPictonBlue);
-  graphics_draw_circle(ctx, e, 9);
+  // 月、そのあと太陽（重なったら太陽を上に）
+  const GPoint mp = sky_point(c, s_moon_pos), sp = sky_point(c, s_sun_pos);
+  draw_moon_disc(ctx, mp, 7, s_moon_pos.alt < 0);
+  draw_sun_disc(ctx, sp, s_sun_pos.alt < -0.833f);
 
-  // 太陽: 昼は金色、夜は暗く
-  const GPoint s = GPoint(c.x + 17, c.y - 16);
-  const bool day = is_day();
-  const GColor sun = day ? GColorYellow : GColorWindsorTan;
-  graphics_context_set_fill_color(ctx, sun);
-  graphics_fill_circle(ctx, s, 3);
-  for (int i = 0; i < 8; i++) tick(ctx, s, 50, 75, ang(i * 450), 1, sun);
-
-  text_at(ctx, "SUN-MOON", s_f_tiny, c.x + 8, c.y + 24, 9, 3, GColorCeleste);
+  graphics_context_set_stroke_color(ctx, GColorCadetBlue);
+  graphics_draw_circle(ctx, c, 33);
+  text_at(ctx, "SUN-MOON", s_f_tiny, c.x, c.y + 22, 9, 3, GColorCeleste);
 }
 
 static void draw_brand_and_date(GContext *ctx) {
@@ -426,7 +444,6 @@ static void update_proc(Layer *layer, GContext *ctx) {
 static void tick_handler(struct tm *t, TimeUnits changed) {
   s_local = *t;
   s_utc = time(NULL);
-  if (s_sun_day != s_local.tm_yday) calc_sun();
   layer_mark_dirty(s_layer);
 }
 
@@ -468,7 +485,7 @@ static void inbox_handler(DictionaryIterator *it, void *ctx) {
   s_lon = lon->value->int32;
   persist_write_int(PERSIST_LAT, s_lat);
   persist_write_int(PERSIST_LON, s_lon);
-  calc_sun();
+  calc_sky();
   layer_mark_dirty(s_layer);
 }
 
@@ -504,7 +521,7 @@ static void init(void) {
   if (persist_exists(PERSIST_COMPASS)) s_show_compass = persist_read_bool(PERSIST_COMPASS);
   s_utc = time(NULL);
   s_local = *localtime(&s_utc);
-  calc_sun();
+  calc_sky();
   s_battery = battery_state_service_peek().charge_percent;
 
   s_window = window_create();
