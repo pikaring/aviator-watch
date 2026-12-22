@@ -1,0 +1,533 @@
+// Aviator: 機械式パイロットウォッチ風のウォッチフェイス（Pebble Round 2 / gabbro、260×260）。
+// 左に UTC の24時間計、右に太陽と月（月相）、上にコンパス帯、下に燃料計風の電池残量を置く。
+#include <pebble.h>
+
+#define CX 130
+#define CY 130
+#define PI_F 3.14159265f
+
+#define PERSIST_LAT 1
+#define PERSIST_LON 2
+#define PERSIST_SECONDS 3
+#define PERSIST_COMPASS 4
+#define DEFAULT_LAT 418000   // 函館（緯度・経度 × 10000）
+#define DEFAULT_LON 1407300
+
+// 色（64色パレット）
+#define C_LUME   GColorMintGreen     // 夜光
+#define C_ORANGE GColorOrange
+#define C_GREY   GColorLightGray
+#define C_PANEL  GColorDarkGray
+#define C_TEAL   GColorTiffanyBlue
+#define C_RED    GColorRed
+#define C_NAVY   GColorOxfordBlue
+#define C_NAVY2  GColorDukeBlue
+
+static Window *s_window;
+static Layer *s_layer;
+static GFont s_f_num, s_f_brand, s_f_small, s_f_tiny, s_f_date, s_f_day;
+
+static struct tm s_local;
+static time_t s_utc;
+static bool s_show_seconds = true, s_show_compass = true;
+static int s_heading = -1;         // 度。-1 は未取得
+static int s_battery = 100;
+static int32_t s_lat = DEFAULT_LAT, s_lon = DEFAULT_LON;
+static int s_sunrise = 360, s_sunset = 1080;  // その日の日の出・日の入り（0時からの分）。-1 は一日中夜、1440 は一日中昼
+static int s_sun_day = -1;         // 日の出を計算した日（tm_yday）
+
+// ---------- 小さな道具 ----------
+static int32_t ang(int32_t deg10) {  // 0.1° → Pebble の角度
+  return TRIG_MAX_ANGLE * deg10 / 3600;
+}
+
+static GPoint polar(GPoint c, int r10, int32_t a) {  // r10 は 0.1px 単位
+  return GPoint(c.x + r10 * sin_lookup(a) / TRIG_MAX_RATIO / 10, c.y - r10 * cos_lookup(a) / TRIG_MAX_RATIO / 10);
+}
+
+static void radial(GContext *ctx, GPoint c, int r_out, int width, int deg_from, int deg_to, GColor color) {
+  graphics_context_set_fill_color(ctx, color);
+  graphics_fill_radial(ctx, GRect(c.x - r_out, c.y - r_out, r_out * 2 + 1, r_out * 2 + 1), GOvalScaleModeFitCircle,
+                       width, DEG_TO_TRIGANGLE(deg_from), DEG_TO_TRIGANGLE(deg_to));
+}
+
+static void tick(GContext *ctx, GPoint c, int r1_10, int r2_10, int32_t a, int width, GColor color) {
+  graphics_context_set_stroke_color(ctx, color);
+  graphics_context_set_stroke_width(ctx, width);
+  graphics_draw_line(ctx, polar(c, r1_10, a), polar(c, r2_10, a));
+}
+
+// 文字を中心 (x, y) に置く。font_top は字の上の余白（フォントごとに違う）
+static void text_at(GContext *ctx, const char *s, GFont font, int x, int y, int h, int font_top, GColor color) {
+  graphics_context_set_text_color(ctx, color);
+  graphics_draw_text(ctx, s, font, GRect(x - 60, y - h / 2 - font_top, 120, h + font_top + 4), GTextOverflowModeFill,
+                     GTextAlignmentCenter, NULL);
+}
+
+// 字間をあけて中心 (x, y) に置く（ASCII のみ）
+static void spaced_at(GContext *ctx, const char *s, GFont font, int x, int y, int h, int font_top, int gap,
+                      GColor color) {
+  int widths[24], total = 0, n = 0;
+  char ch[2] = {0, 0};
+  for (; s[n] && n < 24; n++) {
+    ch[0] = s[n];
+    widths[n] = graphics_text_layout_get_content_size(ch, font, GRect(0, 0, 40, 40), GTextOverflowModeFill,
+                                                      GTextAlignmentLeft).w;
+    total += widths[n] + (n ? gap : 0);
+  }
+  int left = x - total / 2;
+  graphics_context_set_text_color(ctx, color);
+  for (int i = 0; i < n; i++) {
+    ch[0] = s[i];
+    graphics_draw_text(ctx, ch, font, GRect(left, y - h / 2 - font_top, widths[i] + 4, h + font_top + 4),
+                       GTextOverflowModeFill, GTextAlignmentLeft, NULL);
+    left += widths[i] + gap;
+  }
+}
+
+// ---------- 太陽と月の計算 ----------
+static float fsin(float rad) {
+  return (float)sin_lookup((int32_t)(rad / (2 * PI_F) * TRIG_MAX_ANGLE)) / TRIG_MAX_RATIO;
+}
+static float fcos(float rad) {
+  return (float)cos_lookup((int32_t)(rad / (2 * PI_F) * TRIG_MAX_ANGLE)) / TRIG_MAX_RATIO;
+}
+static float fsqrt(float x) {
+  if (x <= 0) return 0;
+  float r = x > 1 ? x : 1;
+  for (int i = 0; i < 20; i++) r = (r + x / r) / 2;
+  return r;
+}
+static float facos(float x) {
+  const int32_t a = atan2_lookup((int16_t)(fsqrt(1 - x * x) * 10000), (int16_t)(x * 10000));
+  return (float)a / TRIG_MAX_ANGLE * 2 * PI_F;
+}
+
+// NOAA の簡易式で、その日の日の出・日の入りを地方時の分で求める
+static void calc_sun(void) {
+  const float lat = s_lat / 10000.0f * PI_F / 180, lon = s_lon / 10000.0f;
+  const float g = 2 * PI_F / 365 * s_local.tm_yday;
+  const float eqtime = 229.18f * (0.000075f + 0.001868f * fcos(g) - 0.032077f * fsin(g) - 0.014615f * fcos(2 * g) -
+                                  0.040849f * fsin(2 * g));
+  const float decl = 0.006918f - 0.399912f * fcos(g) + 0.070257f * fsin(g) - 0.006758f * fcos(2 * g) +
+                     0.000907f * fsin(2 * g) - 0.002697f * fcos(3 * g) + 0.00148f * fsin(3 * g);
+  const float cos_ha = (fcos(90.833f * PI_F / 180) / (fcos(lat) * fcos(decl))) - fsin(lat) / fcos(lat) * fsin(decl) / fcos(decl);
+  s_sun_day = s_local.tm_yday;
+  if (cos_ha > 1) {  // 一日中夜
+    s_sunrise = -1;
+    s_sunset = -1;
+    return;
+  }
+  if (cos_ha < -1) {  // 一日中昼
+    s_sunrise = 0;
+    s_sunset = 1440;
+    return;
+  }
+  const float ha = facos(cos_ha) * 180 / PI_F;
+  const int offset = s_local.tm_gmtoff / 60;
+  s_sunrise = ((int)(720 - 4 * (lon + ha) - eqtime) + offset + 1440) % 1440;
+  s_sunset = ((int)(720 - 4 * (lon - ha) - eqtime) + offset + 1440) % 1440;
+}
+
+static bool is_day(void) {
+  const int m = s_local.tm_hour * 60 + s_local.tm_min;
+  if (s_sunrise < 0) return false;
+  if (s_sunset >= 1440) return true;
+  return s_sunrise <= s_sunset ? (m >= s_sunrise && m < s_sunset) : (m >= s_sunrise || m < s_sunset);
+}
+
+// 月齢（日 × 100）。2000-01-06 18:14 UTC の新月から数える
+static int moon_age100(void) {
+  const int64_t since = (int64_t)s_utc - 947182440;
+  const int64_t period = 2551443;  // 29.53059 日（秒）
+  int64_t r = since % period;
+  if (r < 0) r += period;
+  return (int)(r * 100 / 86400);
+}
+
+// ---------- 文字盤 ----------
+static void draw_dial(GContext *ctx) {
+  const GPoint c = GPoint(CX, CY);
+  graphics_context_set_fill_color(ctx, GColorBlack);
+  graphics_fill_rect(ctx, GRect(0, 0, 260, 260), 0, GCornerNone);
+  radial(ctx, c, 129, 3, 0, 360, GColorDarkGray);  // ケース
+  graphics_context_set_stroke_color(ctx, GColorDarkGray);
+  graphics_context_set_stroke_width(ctx, 1);
+  graphics_draw_circle(ctx, c, 121);
+  for (int i = 0; i < 60; i++) {
+    if (i % 5 == 0) tick(ctx, c, 1140, 1200, ang(i * 60), 3, GColorWhite);
+    else tick(ctx, c, 1170, 1200, ang(i * 60), 1, C_GREY);
+  }
+}
+
+static void draw_numerals(GContext *ctx) {
+  static const char *labels[] = {"", "1", "2", "", "4", "5", "", "7", "8", "", "10", "11"};
+  for (int h = 1; h < 12; h++) {
+    if (!labels[h][0]) continue;
+    const GPoint p = polar(GPoint(CX, CY), 870, ang(h * 300));
+    text_at(ctx, labels[h], s_f_num, p.x, p.y, 22, 7, GColorWhite);
+  }
+  // 12時の三角と、両脇の点
+  const GPoint top = GPoint(CX, CY - 97), bl = GPoint(CX - 9, CY - 79), br = GPoint(CX + 9, CY - 79);
+  GPoint tri[3] = {top, br, bl};
+  GPath path = {.num_points = 3, .points = tri, .rotation = 0, .offset = GPointZero};
+  graphics_context_set_fill_color(ctx, C_LUME);
+  gpath_draw_filled(ctx, &path);
+  graphics_context_set_stroke_color(ctx, GColorWhite);
+  graphics_context_set_stroke_width(ctx, 1);
+  gpath_draw_outline(ctx, &path);
+  for (int s = -1; s <= 1; s += 2) {
+    const GPoint d = polar(GPoint(CX, CY), 880, ang(s * 135));
+    graphics_context_set_fill_color(ctx, C_LUME);
+    graphics_fill_circle(ctx, d, 4);
+    graphics_draw_circle(ctx, d, 4);
+  }
+}
+
+// 上弧のコンパス帯。方位が中央の指標の下に来るよう、目盛りがすべる
+static void draw_compass(GContext *ctx) {
+  const GPoint c = GPoint(CX, CY);
+  radial(ctx, c, 113, 13, -54, 54, C_PANEL);
+  static const char *names[] = {"N", "NE", "E", "SE", "S", "SW", "W", "NW"};
+  const int hdg = s_heading < 0 ? 0 : s_heading;
+  const GColor dim = s_heading < 0 ? C_GREY : GColorWhite;
+  for (int h = 0; h < 360; h += 15) {
+    const int rel = ((h - hdg + 540) % 360) - 180;
+    if (rel > 50 || rel < -50) continue;
+    const int32_t a2 = ang(rel * 62 / 10);  // 帯は 0.62 倍に縮める
+    if (h % 45 == 0) tick(ctx, c, 1010, 1050, a2, 2, dim);
+    else tick(ctx, c, 1010, 1035, a2, 1, C_GREY);
+    if (h % 45 == 0 && rel <= 48 && rel >= -48) {
+      const GPoint p = polar(c, 1105 + 15, a2);
+      text_at(ctx, names[h / 45], s_f_tiny, p.x, p.y, 9, 3,
+              s_heading >= 0 && rel == 0 ? C_ORANGE : dim);
+    }
+  }
+  // 中央の指標
+  GPoint tri[3] = {GPoint(CX - 4, CY - 101), GPoint(CX + 4, CY - 101), GPoint(CX, CY - 96)};
+  GPath path = {.num_points = 3, .points = tri, .rotation = 0, .offset = GPointZero};
+  graphics_context_set_fill_color(ctx, C_ORANGE);
+  gpath_draw_filled(ctx, &path);
+  char buf[16];
+  if (s_heading < 0) snprintf(buf, sizeof(buf), "HDG ---");
+  else snprintf(buf, sizeof(buf), "HDG %03d", s_heading);
+  text_at(ctx, buf, s_f_tiny, CX, 60, 9, 3, C_GREY);
+}
+
+// 下弧の燃料計（電池残量）。左端が E、右端が F
+static void draw_fuel(GContext *ctx) {
+  const GPoint c = GPoint(CX, CY);
+  radial(ctx, c, 113, 13, 126, 234, C_PANEL);
+  const int pct = s_battery;
+  const int fill_from = 234 - pct * 108 / 100;
+  const int red_end = 234 - 15 * 108 / 100;
+  if (pct <= 15) {
+    radial(ctx, c, 110, 7, fill_from, 234, C_RED);
+  } else {
+    radial(ctx, c, 110, 7, red_end, 234, C_RED);
+    radial(ctx, c, 110, 7, fill_from, red_end, C_TEAL);
+  }
+  for (int i = 0; i <= 10; i++) {
+    const bool major = i % 5 == 0;
+    tick(ctx, c, 1010, major ? 1050 : 1035, ang(2340 - i * 108), major ? 2 : 1, major ? GColorWhite : C_GREY);
+  }
+  GPoint p = polar(c, 1110, ang(2340 + 40));
+  text_at(ctx, "E", s_f_tiny, p.x, p.y, 9, 3, C_RED);
+  p = polar(c, 1110, ang(1800));
+  text_at(ctx, "1/2", s_f_tiny, p.x, p.y + 4, 9, 3, GColorWhite);
+  p = polar(c, 1110, ang(1260 - 40));
+  text_at(ctx, "F", s_f_tiny, p.x, p.y, 9, 3, GColorWhite);
+  char buf[12];
+  snprintf(buf, sizeof(buf), "FUEL %d%%", pct);
+  text_at(ctx, buf, s_f_tiny, CX, 219, 9, 3, C_GREY);
+}
+
+// 左のサブダイヤル: UTC の24時間計（0 が上）
+static void draw_utc(GContext *ctx) {
+  const GPoint c = GPoint(68, 130);
+  graphics_context_set_fill_color(ctx, GColorBlack);
+  graphics_fill_circle(ctx, c, 33);
+  graphics_context_set_stroke_color(ctx, C_GREY);
+  graphics_context_set_stroke_width(ctx, 1);
+  graphics_draw_circle(ctx, c, 33);
+  graphics_context_set_stroke_color(ctx, C_PANEL);
+  graphics_draw_circle(ctx, c, 29);
+  for (int h = 0; h < 24; h++) {
+    if (h % 6 == 0) tick(ctx, c, 240, 290, ang(h * 150), 2, GColorWhite);
+    else tick(ctx, c, 260, 290, ang(h * 150), 1, C_GREY);
+  }
+  static const char *nums[] = {"0", "6", "12", "18"};
+  for (int i = 0; i < 4; i++) {
+    const GPoint p = polar(c, 175, ang(i * 900));
+    text_at(ctx, nums[i], s_f_small, p.x, p.y, 10, 4, GColorWhite);
+  }
+  spaced_at(ctx, "UTC", s_f_tiny, c.x, c.y + 12, 9, 3, 1, C_GREY);
+  struct tm *u = gmtime(&s_utc);
+  const int32_t a = ang((u->tm_hour * 60 + u->tm_min) * 150 / 60);
+  graphics_context_set_antialiased(ctx, false);  // 細い線を色にじみなく
+  tick(ctx, c, -60, 240, a, 3, C_ORANGE);
+  graphics_context_set_antialiased(ctx, true);
+  graphics_context_set_fill_color(ctx, GColorWhite);
+  graphics_fill_circle(ctx, c, 3);
+}
+
+// 右のサブダイヤル: 星空に月（月相）と地球、昼夜で明るさが変わる太陽
+static void draw_sun_moon(GContext *ctx) {
+  const GPoint c = GPoint(192, 130);
+  graphics_context_set_fill_color(ctx, C_NAVY);
+  graphics_fill_circle(ctx, c, 33);
+  graphics_context_set_fill_color(ctx, C_NAVY2);
+  graphics_fill_circle(ctx, c, 29);
+  graphics_context_set_stroke_color(ctx, GColorCadetBlue);
+  graphics_context_set_stroke_width(ctx, 1);
+  graphics_draw_circle(ctx, c, 33);
+
+  // 星（いつも同じ配置）
+  uint32_t seed = 12345;
+  for (int i = 0; i < 46; i++) {
+    seed = seed * 1103515245u + 12345u;
+    const int dx = (int)((seed >> 16) % 61) - 30;
+    seed = seed * 1103515245u + 12345u;
+    const int dy = (int)((seed >> 16) % 61) - 30;
+    if (dx * dx + dy * dy > 27 * 27) continue;
+    graphics_context_set_stroke_color(ctx, i % 3 ? GColorWhite : GColorPastelYellow);
+    graphics_draw_pixel(ctx, GPoint(c.x + dx, c.y + dy));
+  }
+
+  // 月: 1行ずつ、明るい部分と暗い部分を塗り分ける
+  const GPoint m = GPoint(c.x - 7, c.y - 8);
+  const int r = 14;
+  const int age = moon_age100();
+  const int32_t phase = (int32_t)((int64_t)age * TRIG_MAX_ANGLE / 2953);  // 0 新月 → 半周 満月
+  const int32_t k = cos_lookup(phase);  // 1 → -1 → 1
+  const bool waxing = phase < TRIG_MAX_ANGLE / 2;
+  const bool south = s_lat < 0;
+  for (int y = -r; y <= r; y++) {
+    const int w = (int)fsqrt((float)(r * r - y * y));
+    const int t = w * k / TRIG_MAX_RATIO;
+    int lit_l, lit_r;
+    if (waxing != south) {  // 右側が光る
+      lit_l = t;
+      lit_r = w;
+    } else {
+      lit_l = -w;
+      lit_r = -t;
+    }
+    graphics_context_set_stroke_color(ctx, C_NAVY);
+    graphics_draw_line(ctx, GPoint(m.x - w, m.y + y), GPoint(m.x + w, m.y + y));
+    if (lit_r > lit_l) {
+      graphics_context_set_stroke_color(ctx, GColorPastelYellow);
+      graphics_draw_line(ctx, GPoint(m.x + lit_l, m.y + y), GPoint(m.x + lit_r, m.y + y));
+    }
+  }
+  graphics_context_set_stroke_color(ctx, GColorLightGray);
+  graphics_draw_circle(ctx, m, r);
+
+  // 地球
+  const GPoint e = GPoint(c.x - 17, c.y + 14);
+  graphics_context_set_fill_color(ctx, GColorBlueMoon);
+  graphics_fill_circle(ctx, e, 9);
+  graphics_context_set_fill_color(ctx, GColorIslamicGreen);
+  graphics_fill_circle(ctx, GPoint(e.x - 3, e.y - 3), 3);
+  graphics_fill_circle(ctx, GPoint(e.x + 3, e.y + 2), 3);
+  graphics_fill_rect(ctx, GRect(e.x - 1, e.y + 4, 3, 3), 0, GCornerNone);
+  graphics_context_set_fill_color(ctx, GColorWhite);
+  graphics_fill_rect(ctx, GRect(e.x + 1, e.y - 6, 4, 1), 0, GCornerNone);
+  graphics_fill_rect(ctx, GRect(e.x - 6, e.y + 2, 3, 1), 0, GCornerNone);
+  graphics_context_set_fill_color(ctx, C_NAVY);
+  graphics_fill_radial(ctx, GRect(e.x - 9, e.y - 9, 19, 19), GOvalScaleModeFitCircle, 9, DEG_TO_TRIGANGLE(200),
+                       DEG_TO_TRIGANGLE(340));
+  graphics_context_set_stroke_color(ctx, GColorPictonBlue);
+  graphics_draw_circle(ctx, e, 9);
+
+  // 太陽: 昼は金色、夜は暗く
+  const GPoint s = GPoint(c.x + 17, c.y - 16);
+  const bool day = is_day();
+  const GColor sun = day ? GColorYellow : GColorWindsorTan;
+  graphics_context_set_fill_color(ctx, sun);
+  graphics_fill_circle(ctx, s, 3);
+  for (int i = 0; i < 8; i++) tick(ctx, s, 50, 75, ang(i * 450), 1, sun);
+
+  text_at(ctx, "SUN-MOON", s_f_tiny, c.x + 8, c.y + 24, 9, 3, GColorCeleste);
+}
+
+static void draw_brand_and_date(GContext *ctx) {
+  spaced_at(ctx, "AVIATOR", s_f_brand, CX, 84, 13, 4, 2, GColorWhite);
+  spaced_at(ctx, "GMT CHRONOMETER", s_f_tiny, CX, 97, 9, 3, 1, C_GREY);
+  graphics_context_set_fill_color(ctx, GColorWhite);
+  graphics_fill_rect(ctx, GRect(102, 166, 56, 24), 3, GCornersAll);
+  graphics_context_set_stroke_color(ctx, GColorDarkGray);
+  graphics_context_set_stroke_width(ctx, 1);
+  graphics_draw_line(ctx, GPoint(132, 169), GPoint(132, 186));
+  char day[4], date[4];
+  strftime(day, sizeof(day), "%a", &s_local);
+  for (char *p = day; *p; p++) {
+    if (*p >= 'a' && *p <= 'z') *p -= 'a' - 'A';
+  }
+  strftime(date, sizeof(date), "%d", &s_local);
+  text_at(ctx, day, s_f_day, 117, 178, 11, 4, GColorBlack);
+  text_at(ctx, date, s_f_date, 145, 177, 14, 6, GColorBlack);
+}
+
+// 剣型の針: 先端、中心の左右、尾の4点
+static void draw_hand(GContext *ctx, int32_t a, int len, int tail, int half_w, GColor fill) {
+  const GPoint c = GPoint(CX, CY);
+  const int32_t perp = a + TRIG_MAX_ANGLE / 4;
+  GPoint pts[4] = {polar(c, len * 10, a), polar(c, half_w * 10, perp), polar(c, tail * 10, a + TRIG_MAX_ANGLE / 2),
+                   polar(c, half_w * 10, perp + TRIG_MAX_ANGLE / 2)};
+  GPath path = {.num_points = 4, .points = pts, .rotation = 0, .offset = GPointZero};
+  graphics_context_set_fill_color(ctx, fill);
+  gpath_draw_filled(ctx, &path);
+  graphics_context_set_stroke_color(ctx, GColorWhite);
+  graphics_context_set_stroke_width(ctx, 1);
+  gpath_draw_outline(ctx, &path);
+  // 黒い芯線で、明るい盤面の上でも針の向きが分かるようにする
+  graphics_context_set_stroke_color(ctx, GColorBlack);
+  graphics_draw_line(ctx, polar(c, len * 10 * 3 / 10, a), polar(c, len * 10 * 8 / 10, a));
+}
+
+static void draw_hands(GContext *ctx) {
+  const GPoint c = GPoint(CX, CY);
+  const int h = s_local.tm_hour % 12, m = s_local.tm_min, s = s_local.tm_sec;
+  const int sec = s_show_seconds ? s : 0;
+  draw_hand(ctx, ang((h * 60 + m) * 5 + sec / 12), 58, 13, 7, C_LUME);
+  draw_hand(ctx, ang(m * 60 + sec), 88, 15, 5, C_LUME);
+  if (s_show_seconds) {
+    const int32_t sa = ang(s * 60);
+    graphics_context_set_antialiased(ctx, false);
+    tick(ctx, c, -220, 960, sa, 2, C_ORANGE);
+    graphics_context_set_stroke_color(ctx, C_ORANGE);
+    graphics_context_set_stroke_width(ctx, 2);
+    graphics_draw_circle(ctx, polar(c, -200, sa), 5);
+    graphics_context_set_antialiased(ctx, true);
+  }
+  graphics_context_set_fill_color(ctx, GColorBlack);
+  graphics_fill_circle(ctx, c, 5);
+  graphics_context_set_stroke_color(ctx, GColorWhite);
+  graphics_context_set_stroke_width(ctx, 1);
+  graphics_draw_circle(ctx, c, 5);
+  graphics_context_set_fill_color(ctx, C_ORANGE);
+  graphics_fill_circle(ctx, c, 2);
+}
+
+static void update_proc(Layer *layer, GContext *ctx) {
+  graphics_context_set_antialiased(ctx, true);
+  draw_dial(ctx);
+  if (s_show_compass) draw_compass(ctx);
+  draw_fuel(ctx);
+  draw_numerals(ctx);
+  draw_utc(ctx);
+  draw_sun_moon(ctx);
+  draw_brand_and_date(ctx);
+  draw_hands(ctx);
+}
+
+// ---------- イベント ----------
+static void tick_handler(struct tm *t, TimeUnits changed) {
+  s_local = *t;
+  s_utc = time(NULL);
+  if (s_sun_day != s_local.tm_yday) calc_sun();
+  layer_mark_dirty(s_layer);
+}
+
+static void compass_handler(CompassHeadingData data) {
+  int h = -1;
+  if (data.compass_status != CompassStatusDataInvalid && data.compass_status != CompassStatusUnavailable) {
+    h = TRIGANGLE_TO_DEG(TRIG_MAX_ANGLE - (int32_t)data.magnetic_heading) % 360;
+  }
+  if (h != s_heading) {
+    s_heading = h;
+    layer_mark_dirty(s_layer);
+  }
+}
+
+static void battery_handler(BatteryChargeState state) {
+  s_battery = state.charge_percent;
+  layer_mark_dirty(s_layer);
+}
+
+static void subscribe_tick(void);
+
+static void inbox_handler(DictionaryIterator *it, void *ctx) {
+  Tuple *sec = dict_find(it, MESSAGE_KEY_SHOW_SECONDS), *cmp = dict_find(it, MESSAGE_KEY_SHOW_COMPASS);
+  if (sec) {
+    s_show_seconds = sec->value->int32 != 0;
+    persist_write_bool(PERSIST_SECONDS, s_show_seconds);
+    subscribe_tick();
+  }
+  if (cmp) {
+    s_show_compass = cmp->value->int32 != 0;
+    persist_write_bool(PERSIST_COMPASS, s_show_compass);
+    compass_service_unsubscribe();
+    if (s_show_compass) compass_service_subscribe(compass_handler);  // 隠すときはコンパスを止めて電池を節約
+  }
+  if (sec || cmp) layer_mark_dirty(s_layer);
+  Tuple *lat = dict_find(it, MESSAGE_KEY_LATITUDE), *lon = dict_find(it, MESSAGE_KEY_LONGITUDE);
+  if (!lat || !lon) return;
+  s_lat = lat->value->int32;
+  s_lon = lon->value->int32;
+  persist_write_int(PERSIST_LAT, s_lat);
+  persist_write_int(PERSIST_LON, s_lon);
+  calc_sun();
+  layer_mark_dirty(s_layer);
+}
+
+// 秒針を出さないときは1分ごとに書き換える
+static void subscribe_tick(void) {
+  tick_timer_service_unsubscribe();
+  tick_timer_service_subscribe(s_show_seconds ? SECOND_UNIT : MINUTE_UNIT, tick_handler);
+}
+
+static void window_load(Window *window) {
+  Layer *root = window_get_root_layer(window);
+  s_layer = layer_create(layer_get_bounds(root));
+  layer_set_update_proc(s_layer, update_proc);
+  layer_add_child(root, s_layer);
+}
+
+static void window_unload(Window *window) {
+  layer_destroy(s_layer);
+}
+
+static void init(void) {
+  s_f_num = fonts_get_system_font(FONT_KEY_BITHAM_30_BLACK);
+  s_f_brand = fonts_get_system_font(FONT_KEY_GOTHIC_18_BOLD);
+  s_f_small = fonts_get_system_font(FONT_KEY_GOTHIC_14_BOLD);
+  s_f_tiny = fonts_get_system_font(FONT_KEY_GOTHIC_09);
+  s_f_date = fonts_get_system_font(FONT_KEY_GOTHIC_18_BOLD);
+  s_f_day = fonts_get_system_font(FONT_KEY_GOTHIC_14_BOLD);
+  if (persist_exists(PERSIST_LAT) && persist_exists(PERSIST_LON)) {
+    s_lat = persist_read_int(PERSIST_LAT);
+    s_lon = persist_read_int(PERSIST_LON);
+  }
+  if (persist_exists(PERSIST_SECONDS)) s_show_seconds = persist_read_bool(PERSIST_SECONDS);
+  if (persist_exists(PERSIST_COMPASS)) s_show_compass = persist_read_bool(PERSIST_COMPASS);
+  s_utc = time(NULL);
+  s_local = *localtime(&s_utc);
+  calc_sun();
+  s_battery = battery_state_service_peek().charge_percent;
+
+  s_window = window_create();
+  window_set_background_color(s_window, GColorBlack);
+  window_set_window_handlers(s_window, (WindowHandlers){.load = window_load, .unload = window_unload});
+  window_stack_push(s_window, true);
+  subscribe_tick();
+  battery_state_service_subscribe(battery_handler);
+  compass_service_set_heading_filter(DEG_TO_TRIGANGLE(2));
+  if (s_show_compass) compass_service_subscribe(compass_handler);
+  app_message_register_inbox_received(inbox_handler);
+  app_message_open(64, 16);
+}
+
+static void deinit(void) {
+  tick_timer_service_unsubscribe();
+  battery_state_service_unsubscribe();
+  compass_service_unsubscribe();
+  window_destroy(s_window);
+}
+
+int main(void) {
+  init();
+  app_event_loop();
+  deinit();
+}

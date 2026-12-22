@@ -1,0 +1,92 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Aviator settings</title>
+<style>
+  body { font-family: -apple-system, "Segoe UI", Roboto, sans-serif; background: #0b0d0f; color: #e8ece8; margin: 0; padding: 16px; }
+  h1 { font-size: 18px; text-align: center; color: #fff; letter-spacing: 3px; margin: 4px 0 16px; }
+  .card { background: #16191c; border: 1px solid #3a3f44; border-radius: 8px; padding: 14px 16px; margin-bottom: 14px; }
+  label { display: block; font-size: 13px; color: #aab; margin: 10px 0 4px; }
+  select, input { width: 100%; box-sizing: border-box; padding: 10px; font-size: 16px; background: #0b0d0f; color: #fff; border: 1px solid #555; border-radius: 6px; }
+  .row { display: flex; gap: 10px; }
+  .row > div { flex: 1; }
+  p.note { font-size: 12px; color: #889; margin: 8px 0 0; }
+  button { width: 100%; padding: 14px; font-size: 17px; font-weight: bold; color: #000; background: #aaffaa; border: none; border-radius: 8px; margin-top: 4px; }
+  .hidden { display: none; }
+  .ja { display: block; font-size: 11px; color: #778; margin-top: 2px; }
+  label .ja { display: inline; margin-left: 6px; }
+</style>
+</head>
+<body>
+<h1>AVIATOR</h1>
+
+<div class="card">
+  <label for="source">Location for sunrise and sunset <span class="ja">日の出・日の入りの位置</span></label>
+  <select id="source">
+    <option value="0">Phone location（スマホの位置情報）</option>
+    <option value="1">Enter by hand（手で入力）</option>
+  </select>
+  <div id="manual" class="hidden">
+    <div class="row">
+      <div><label for="lat">Latitude <span class="ja">緯度</span></label><input type="number" id="lat" step="0.01" min="-90" max="90" placeholder="41.80"></div>
+      <div><label for="lon">Longitude <span class="ja">経度</span></label><input type="number" id="lon" step="0.01" min="-180" max="180" placeholder="140.73"></div>
+    </div>
+    <p class="note">North and east are positive.<span class="ja">北緯・東経はプラス、南緯・西経はマイナスで入れます。</span></p>
+  </div>
+</div>
+
+<div class="card">
+  <label for="seconds">Seconds hand <span class="ja">秒針</span></label>
+  <select id="seconds">
+    <option value="1">Show（表示する）</option>
+    <option value="0">Hide: saves battery（表示しない。電池が長持ち）</option>
+  </select>
+  <label for="compass">Compass band <span class="ja">上のコンパス帯</span></label>
+  <select id="compass">
+    <option value="1">Show（表示する）</option>
+    <option value="0">Hide（表示しない）</option>
+  </select>
+</div>
+
+<button id="save">Save<span class="ja" style="display:inline;margin-left:6px;color:#333">保存</span></button>
+
+<script>
+  function $(id) { return document.getElementById(id); }
+  var params = {};
+  location.search.substring(1).split('&').forEach(function(kv) {
+    var p = kv.split('=');
+    if (p[0]) params[p[0]] = decodeURIComponent(p[1] || '');
+  });
+  if (params.source) $('source').value = params.source;
+  if (params.lat) $('lat').value = params.lat;
+  if (params.lon) $('lon').value = params.lon;
+  if (params.seconds) $('seconds').value = params.seconds;
+  if (params.compass) $('compass').value = params.compass;
+
+  function toggle() {
+    $('manual').className = $('source').value === '1' ? '' : 'hidden';
+  }
+  $('source').addEventListener('change', toggle);
+  toggle();
+
+  $('save').addEventListener('click', function() {
+    var cfg = {
+      source: parseInt($('source').value, 10),
+      lat: parseFloat($('lat').value),
+      lon: parseFloat($('lon').value),
+      seconds: parseInt($('seconds').value, 10),
+      compass: parseInt($('compass').value, 10)
+    };
+    if (cfg.source === 1 && (isNaN(cfg.lat) || isNaN(cfg.lon) || Math.abs(cfg.lat) > 90 || Math.abs(cfg.lon) > 180)) {
+      alert('Enter a latitude and longitude. 緯度と経度を入れてください。');
+      return;
+    }
+    // The Pebble app passes return_to when it opens the page; use it if present
+    var base = params.return_to || 'pebblejs://close#';
+    location.href = base + encodeURIComponent(JSON.stringify(cfg));
+  });
+</script>
+</body>
+</html>

@@ -1,0 +1,35 @@
+{
+  "name": "aviator",
+  "author": "MakeAwesomeHappen",
+  "version": "1.0.0",
+  "keywords": [
+    "pebble-app"
+  ],
+  "private": true,
+  "dependencies": {},
+  "pebble": {
+    "displayName": "Aviator",
+    "uuid": "011ef1bb-e5f4-4c22-9eee-3d3e24e0da91",
+    "sdkVersion": "3",
+    "enableMultiJS": true,
+    "capabilities": [
+      "location",
+      "configurable"
+    ],
+    "targetPlatforms": [
+      "gabbro"
+    ],
+    "watchapp": {
+      "watchface": true
+    },
+    "messageKeys": [
+      "LATITUDE",
+      "LONGITUDE",
+      "SHOW_SECONDS",
+      "SHOW_COMPASS"
+    ],
+    "resources": {
+      "media": []
+    }
+  }
+}
