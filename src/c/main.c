@@ -301,8 +301,7 @@ static void draw_moon_disc(GContext *ctx, GPoint m, int r, bool dim) {
   const int32_t phase = (int32_t)((int64_t)age * TRIG_MAX_ANGLE / 2953);  // 0 新月 → 半周 満月
   const int32_t k = cos_lookup(phase);
   const bool right_lit = (phase < TRIG_MAX_ANGLE / 2) != (s_lat < 0);
-  graphics_context_set_fill_color(ctx, GColorBlack);
-  graphics_fill_circle(ctx, m, r);
+  // 欠けた部分は塗らず、空の色を透かす。新月では輪郭線だけになる
   graphics_context_set_stroke_width(ctx, 1);
   graphics_context_set_stroke_color(ctx, dim ? GColorArmyGreen : GColorPastelYellow);
   for (int y = -r; y <= r; y++) {
